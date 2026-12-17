@@ -8,7 +8,40 @@ const {
   isInterrupted, errorForTurn, tailError, errorLabel, errorDetail, formatSeconds,
   formatDuration, turnDurationMs,
   turnFirstTokenMs, averageTtftMs, withTtft, isTokenDelta, runFirstTokenTime, assistantStreamFirstTokenTime,
+  priceEntryFor, timeMultiplierOf, costUsd,
 } = core;
+
+test('costUsd prices cache reads, uncached input and output with the gateway rate', () => {
+  const prices = {
+    'deepseek-v4.1-flash-1214': { input: 1e-6, output: 4e-6, cacheRead: 2e-8, cacheWrite: 0, timePricing: null },
+    'gpt-6.2-sol': { input: 2e-6, output: 8e-6, cacheRead: 5e-7, cacheWrite: 0, timePricing: null },
+  };
+  const ctx = { prices, rate: 0.08 };
+  const usage = { uncachedInputTokens: 1000, cacheReadTokens: 5000, cacheWriteTokens: 0, outputTokens: 1000 };
+  // (1000*1e-6 + 5000*2e-8 + 1000*4e-6) * 0.08 = 0.0051 * 0.08 = 0.000408
+  assert.ok(Math.abs(costUsd(usage, 'deepseek-v4.1-flash-1214', ctx, 0) - 0.000408) < 1e-12);
+  assert.ok(Math.abs(costUsd(usage, 'deepseek-v4.1-flash-1214-extra', ctx, 0) - 0.000408) < 1e-12);
+  assert.equal(costUsd(usage, 'unknown-model', ctx, 0), undefined);
+  assert.equal(costUsd(undefined, 'gpt-6.2-sol', ctx, 0), undefined);
+});
+
+test('timeMultiplierOf applies the gateway peak windows in Asia/Shanghai', () => {
+  const tp = { timezone: 'Asia/Shanghai', weekdays_only: true, periods: [
+    { start_time: '09:00', end_time: '12:00', multiplier: 2 },
+    { start_time: '14:00', end_time: '18:00', multiplier: 2 },
+  ] };
+  assert.equal(timeMultiplierOf(tp, Date.parse('2026-12-15T02:00:00Z')), 2); // Tue 10:00 +08
+  assert.equal(timeMultiplierOf(tp, Date.parse('2026-12-15T05:00:00Z')), 1); // Tue 13:00 +08
+  assert.equal(timeMultiplierOf(tp, Date.parse('2026-12-19T02:00:00Z')), 1); // Sat 10:00 +08
+  assert.equal(timeMultiplierOf(null, 0), 1);
+});
+
+test('priceEntryFor matches exact names first and falls back to a prefix match', () => {
+  const prices = { 'deepseek-v4.1-flash': { input: 1 }, 'deepseek-v4.1-flash-1214': { input: 2 } };
+  assert.equal(priceEntryFor('deepseek-v4.1-flash-1214', prices).input, 2);
+  assert.equal(priceEntryFor('deepseek-v4.1-flash-xyz', prices).input, 1);
+  assert.equal(priceEntryFor('other', prices), undefined);
+});
 
 test('hitRate divides cache reads by the whole billed prompt', () => {
   assert.equal(hitRate({ uncachedInputTokens: 1000, cacheReadTokens: 3000, cacheWriteTokens: 0, outputTokens: 500 }), 0.75);
@@ -116,12 +149,13 @@ test('usageOfTurn sums every assistant step of the same turn', () => {
   assert.equal(usageOfTurn(nodes, 9), undefined);
 });
 
-test('classify uses the 90/80 cut points', () => {
+test('classify uses the 85/60 cut points', () => {
+  assert.equal(classify(0.99), 'ok');
   assert.equal(classify(0.9), 'ok');
-  assert.equal(classify(0.95), 'ok');
-  assert.equal(classify(0.85), 'warn');
-  assert.equal(classify(0.8), 'warn');
-  assert.equal(classify(0.79), 'danger');
+  assert.equal(classify(0.85), 'ok');
+  assert.equal(classify(0.84), 'warn');
+  assert.equal(classify(0.6), 'warn');
+  assert.equal(classify(0.59), 'danger');
   assert.equal(classify(0.1), 'danger');
   assert.equal(classify(undefined), 'unknown');
   assert.equal(classify(0.5, { warn: 0.4, danger: 0.2 }), 'ok');

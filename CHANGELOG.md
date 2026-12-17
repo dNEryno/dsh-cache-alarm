@@ -1,5 +1,13 @@
 # 更新日志
 
+## 未发布：本机增强（2026-12-06 至 2026-12-15，2026-12-18 同步）
+
+- **上下文提醒徽章**：`client.js` / `client.template.js` 新增上下文徽章，显示本轮实际送出的提示词总量；达到 15 万提示、25 万警告并改变颜色。缓存命中偏低时直接把「未缓存输入 / 缓存读取」两个数字并列显示，悬停给出未命中、缓存读、缓存写、输出、总计、命中率及占窗口比例明细。
+- **花费与钱包**：`index.js` 新增网关用量查询与价目表换算（按当前模型的提供商、价格与时段折算），`core.mjs` 导出 `costUsd` 等计算函数；每条回复悬停显示本轮花费与会话累计花费，状态行显示今日已花与请求次数。
+- **「1214 验真」守卫**：`index.js` 新增 `/verify-guard/api` 与 `/verify1214`；状态行小按钮可在后台跑模型指纹检测，不占输入框、不打断当前回合。结论按提供商与模型分别记录；判定失败时拦截对应模型请求并给出提示，子智能体共用检测结果并写 `verify-guard.log`。
+- **界面细节**：状态行与悬停浮窗随新徽章、新按钮同步调整布局和配色，保持紧凑；模型名、验真状态与钱包状态都在悬停里给出来源或更新时间。
+- **测试与文档**：`core.test.mjs` 补花费与显示相关断言，`docs/DETAIL.md` 补上下文徽章、花费、模型指纹守卫的行为说明。修改文件：`client.js`、`client.template.js`、`core.mjs`、`core.test.mjs`、`index.js`、`docs/DETAIL.md`。
+
 ## 0.2.8 — 2026-11-27
 
 - **修复启动崩溃（致命）**：本插件以 `immediately: true` 静态加载，不走 client runner 的优先级改写，`retireOccupant` 用默认 `priority: 0` 注册 `activity`/`usage`，与内置 ui-chat 同 id 同优先级撞车，导致整机 boot 失败（`list slot "conversation.composer.dock" already has an entry with id "activity" at priority 0`）。改为显式传入严格负的 `priority`（从 `-1000` 递减）才能真正压过内置格子。退役 `activity`/`usage` 的产品意图不变。

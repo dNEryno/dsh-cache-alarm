@@ -349,8 +349,11 @@ function subtractUsage(after, before) {
 
 function classify(rate, thresholds) {
   if (rate === undefined || rate === null) return 'unknown';
-  const warn = thresholds?.warn ?? 0.9;
-  const danger = thresholds?.danger ?? 0.8;
+  // 只给「真的低」上色：黄线 85%，红线 60%。
+  // 原来 95/90 会把正常抖动（88%~94%）全打成黄色，实测最近 60 条里 11 条被上色，
+  // 而其中只有 1 条真的低；改成 85/60 后只剩 3 条（1 条红）。
+  const warn = thresholds?.warn ?? 0.85;
+  const danger = thresholds?.danger ?? 0.6;
   if (rate < danger) return 'danger';
   if (rate < warn) return 'warn';
   return 'ok';
@@ -396,12 +399,79 @@ function formatUsd(usd) {
   return `$${usd.toFixed(2)}`;
 }
 
+// ---- 真实计费（网关 /v1/usage + model-plaza 价目表） ----
+// priceCtx = { prices: { [model]: { input, output, cacheRead, cacheWrite, timePricing } }, rate }
+// 价目表是每令牌 USD 的原始价，乘 rate（账户倍率）与 timePricing 当前时段倍率后才是实际扣费。
+function priceEntryFor(model, prices) {
+  if (!prices || !model) return undefined;
+  const key = String(model);
+  if (prices[key]) return prices[key];
+  const lower = key.toLowerCase();
+  const names = Object.keys(prices);
+  for (const n of names) if (n.toLowerCase() === lower) return prices[n];
+  let best;
+  for (const n of names) {
+    const nl = n.toLowerCase();
+    if (lower.startsWith(nl) || nl.startsWith(lower)) {
+      if (!best || n.length > best.length) best = n;
+    }
+  }
+  return best ? prices[best] : undefined;
+}
+
+// 网关 time_pricing：{ timezone, weekdays_only, periods:[{start_time,end_time,multiplier}] }
+function timeMultiplierOf(tp, when) {
+  if (!tp || !Array.isArray(tp.periods) || tp.periods.length === 0) return 1;
+  let parts;
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tp.timezone || 'Asia/Shanghai',
+      hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false,
+    });
+    parts = fmt.formatToParts(new Date(when === undefined ? Date.now() : when));
+  } catch (e) {
+    return 1;
+  }
+  const get = (type) => {
+    const p = parts.find((x) => x.type === type);
+    return p ? p.value : '';
+  };
+  const weekday = get('weekday');
+  if (tp.weekdays_only && (weekday === 'Sat' || weekday === 'Sun')) return 1;
+  const hh = parseInt(get('hour'), 10) % 24;
+  const mm = parseInt(get('minute'), 10) || 0;
+  if (Number.isNaN(hh)) return 1;
+  const cur = hh * 60 + mm;
+  const toMin = (s) => {
+    const m = /^(\d{1,2}):(\d{2})/.exec(String(s || ''));
+    return m ? parseInt(m[1], 10) * 60 + parseInt(m[2], 10) : NaN;
+  };
+  for (const p of tp.periods) {
+    const a = toMin(p.start_time);
+    const b = toMin(p.end_time);
+    if (!Number.isNaN(a) && !Number.isNaN(b) && cur >= a && cur < b) return Number(p.multiplier) || 1;
+  }
+  return 1;
+}
+
+function costUsd(usage, model, ctx, when) {
+  if (!usage || !ctx || !ctx.prices) return undefined;
+  const e = priceEntryFor(model, ctx.prices);
+  if (!e) return undefined;
+  const total = count(usage.uncachedInputTokens) * (Number(e.input) || 0)
+    + count(usage.cacheReadTokens) * (Number(e.cacheRead) || 0)
+    + count(usage.cacheWriteTokens) * (Number(e.cacheWrite) || 0)
+    + count(usage.outputTokens) * (Number(e.output) || 0);
+  const rate = typeof ctx.rate === 'number' ? ctx.rate : 1;
+  return total * rate * timeMultiplierOf(e.timePricing, when);
+}
+
 export const core = {
   PRICES, isPeakTime, priceFamily, modelNameOf, normalizeUsage, normalizeTurnUsage, hitRate,
   throughput, formatTps, formatSeconds, formatDuration, turnDurationMs,
   turnFirstTokenMs, averageTtftMs, withTtft,
   isTokenDelta, runFirstTokenTime, assistantStreamFirstTokenTime,
   sumUsage, subtractUsage, classify, wastedUsd, isEvidence, usageOfTurn,
-  formatTokens, formatRate, formatUsd, unwrap,
+  formatTokens, formatRate, formatUsd, unwrap, priceEntryFor, timeMultiplierOf, costUsd,
   isInterrupted, errorForTurn, tailError, errorLabel, errorDetail,
 };

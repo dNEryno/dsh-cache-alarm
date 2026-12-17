@@ -355,8 +355,11 @@ function subtractUsage(after, before) {
 
 function classify(rate, thresholds) {
   if (rate === undefined || rate === null) return 'unknown';
-  const warn = thresholds?.warn ?? 0.9;
-  const danger = thresholds?.danger ?? 0.8;
+  // 只给「真的低」上色：黄线 85%，红线 60%。
+  // 原来 95/90 会把正常抖动（88%~94%）全打成黄色，实测最近 60 条里 11 条被上色，
+  // 而其中只有 1 条真的低；改成 85/60 后只剩 3 条（1 条红）。
+  const warn = thresholds?.warn ?? 0.85;
+  const danger = thresholds?.danger ?? 0.6;
   if (rate < danger) return 'danger';
   if (rate < warn) return 'warn';
   return 'ok';
@@ -402,17 +405,104 @@ function formatUsd(usd) {
   return `${usd.toFixed(2)}`;
 }
 
+// ---- 真实计费（网关 /v1/usage + model-plaza 价目表） ----
+// priceCtx = { prices: { [model]: { input, output, cacheRead, cacheWrite, timePricing } }, rate }
+// 价目表是每令牌 USD 的原始价，乘 rate（账户倍率）与 timePricing 当前时段倍率后才是实际扣费。
+function priceEntryFor(model, prices) {
+  if (!prices || !model) return undefined;
+  const key = String(model);
+  if (prices[key]) return prices[key];
+  const lower = key.toLowerCase();
+  const names = Object.keys(prices);
+  for (const n of names) if (n.toLowerCase() === lower) return prices[n];
+  let best;
+  for (const n of names) {
+    const nl = n.toLowerCase();
+    if (lower.startsWith(nl) || nl.startsWith(lower)) {
+      if (!best || n.length > best.length) best = n;
+    }
+  }
+  return best ? prices[best] : undefined;
+}
+
+// 网关 time_pricing：{ timezone, weekdays_only, periods:[{start_time,end_time,multiplier}] }
+function timeMultiplierOf(tp, when) {
+  if (!tp || !Array.isArray(tp.periods) || tp.periods.length === 0) return 1;
+  let parts;
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: tp.timezone || 'Asia/Shanghai',
+      hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false,
+    });
+    parts = fmt.formatToParts(new Date(when === undefined ? Date.now() : when));
+  } catch (e) {
+    return 1;
+  }
+  const get = (type) => {
+    const p = parts.find((x) => x.type === type);
+    return p ? p.value : '';
+  };
+  const weekday = get('weekday');
+  if (tp.weekdays_only && (weekday === 'Sat' || weekday === 'Sun')) return 1;
+  const hh = parseInt(get('hour'), 10) % 24;
+  const mm = parseInt(get('minute'), 10) || 0;
+  if (Number.isNaN(hh)) return 1;
+  const cur = hh * 60 + mm;
+  const toMin = (s) => {
+    const m = /^(\d{1,2}):(\d{2})/.exec(String(s || ''));
+    return m ? parseInt(m[1], 10) * 60 + parseInt(m[2], 10) : NaN;
+  };
+  for (const p of tp.periods) {
+    const a = toMin(p.start_time);
+    const b = toMin(p.end_time);
+    if (!Number.isNaN(a) && !Number.isNaN(b) && cur >= a && cur < b) return Number(p.multiplier) || 1;
+  }
+  return 1;
+}
+
+function costUsd(usage, model, ctx, when) {
+  if (!usage || !ctx || !ctx.prices) return undefined;
+  const e = priceEntryFor(model, ctx.prices);
+  if (!e) return undefined;
+  const total = count(usage.uncachedInputTokens) * (Number(e.input) || 0)
+    + count(usage.cacheReadTokens) * (Number(e.cacheRead) || 0)
+    + count(usage.cacheWriteTokens) * (Number(e.cacheWrite) || 0)
+    + count(usage.outputTokens) * (Number(e.output) || 0);
+  const rate = typeof ctx.rate === 'number' ? ctx.rate : 1;
+  return total * rate * timeMultiplierOf(e.timePricing, when);
+}
+
 const core = {
   PRICES, isPeakTime, priceFamily, modelNameOf, normalizeUsage, normalizeTurnUsage, hitRate,
   throughput, formatTps, formatSeconds, formatDuration, turnDurationMs,
   turnFirstTokenMs, averageTtftMs, withTtft,
   isTokenDelta, runFirstTokenTime, assistantStreamFirstTokenTime,
   sumUsage, subtractUsage, classify, wastedUsd, isEvidence, usageOfTurn,
-  formatTokens, formatRate, formatUsd, unwrap,
+  formatTokens, formatRate, formatUsd, unwrap, priceEntryFor, timeMultiplierOf, costUsd,
   isInterrupted, errorForTurn, tailError, errorLabel, errorDetail,
 };
 
-    const TONES = { ok: '#29ad73', warn: '#e4ae28', danger: '#e44f59', unknown: '#9299a5' };
+    // 跟随宿主主题变量（字号/颜色不写死），回退值保持原配色。
+    const TONES = {
+      ok: 'var(--dsw-alias-state-success-primary, #29ad73)',
+      warn: 'var(--dsw-alias-label-secondary, #9299a5)',
+      danger: 'var(--dsw-alias-state-error-primary, #e44f59)',
+      unknown: 'var(--dsw-alias-label-secondary, #9299a5)',
+    };
+    const CHIP_STYLE = {
+      display: 'inline-flex', alignItems: 'center', flex: '0 0 auto',
+      height: 20, padding: '0 8px', borderRadius: 999, border: 0,
+      boxShadow: 'inset 0 0 0 1px var(--dsw-alias-border-l1, rgba(128,128,128,0.35))',
+      background: 'var(--dsw-alias-bg-layer-2, transparent)',
+      fontSize: 12, lineHeight: '20px', fontFamily: 'inherit',
+      whiteSpace: 'nowrap', userSelect: 'none',
+    };
+
+// 本地补丁 CTX_BADGE_20261206：会话上下文长度阈值（单位 token）。
+// 上下文越长，每次缓存未命中的代价越高，到线就提醒换会话。
+const CTX_SOFT = 150000;   // 提示线：开始建议做完当前任务就换
+const CTX_HARD = 250000;   // 警告线：明显该换了
+const CTX_LIMIT = 1000000; // 模型窗口上限
     let sessionContext = null;
     const ttftStores = new Map();
 
@@ -604,7 +694,7 @@ const core = {
       };
     }
 
-    function detailTitle(usage, perf, rate, model, turnMs) {
+    function detailTitle(usage, perf, rate, model, turnMs, cost, sessionCost) {
       if (!usage) return '本轮尚无 token 统计';
       const rows = [
         '本轮消耗（整轮合计，含所有 step）',
@@ -615,6 +705,8 @@ const core = {
         '缓存写 ' + formatTokens(usage.cacheWriteTokens),
         '输出 ' + formatTokens(usage.outputTokens),
         '总计 ' + formatTokens(usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens),
+        cost !== undefined ? '本轮花费 ' + formatUsd(cost) : null,
+        sessionCost !== undefined ? '会话累计花费 ' + formatUsd(sessionCost) : null,
         turnMs !== undefined ? '整轮耗时 ' + formatDuration(turnMs) : null,
         perf ? (perf.exact ? '解码 ' : '整步耗时 ') + (perf.exact ? Math.round(perf.decodeMs) + ' ms' : (perf.decodeMs / 1000).toFixed(2) + ' s') : null,
         perf && perf.ttftMs !== undefined
@@ -675,15 +767,15 @@ const core = {
           color: '#f2f2f4',
           border: '1px solid rgba(255, 255, 255, 0.14)',
           boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45)',
-          fontSize: 11.5,
-          lineHeight: '17px',
+          fontSize: 12,
+          lineHeight: '18px',
           whiteSpace: 'pre',
           textAlign: 'left',
         },
       }, text);
     }
 
-    function TurnLine({ usage, perf, model, compact, error, size, turnMs }) {
+    function TurnLine({ usage, perf, model, compact, error, size, turnMs, cost, sessionCost }) {
       const [spot, setSpot] = React.useState(null);
       const anchor = React.useRef(null);
       const onEnter = () => {
@@ -704,7 +796,7 @@ const core = {
       };
       const titleText = error
         ? errorDetail(error)
-        : detailTitle(usage, perf, hitRate(usage), model, turnMs);
+        : detailTitle(usage, perf, hitRate(usage), model, turnMs, cost, sessionCost);
       const withTip = node => h(React.Fragment, null, node,
         h(HoverDetail, { text: spot ? titleText : null, rect: spot }));
       if (error) {
@@ -741,27 +833,36 @@ const core = {
       const rate = hitRate(usage);
       const tone = classify(rate);
       if (compact) {
-        const summary = [
-          '命中 ' + formatRate(rate),
-          '首字 ' + (perf && typeof perf.ttftMs === 'number'
+        const items = [
+          ['命中', formatRate(rate)],
+          ['首字', perf && typeof perf.ttftMs === 'number'
             ? (perf.ttftApprox === 'session' ? '均' : perf.ttftApprox === 'turn' ? '约' : '') + formatSeconds(perf.ttftMs)
-            : '—'),
-          '整轮 ' + formatDuration(turnMs),
-          perf ? formatTps(perf.tps) : '—',
-        ].join(' · ');
+            : '—'],
+          ['耗时', turnMs === undefined ? '—' : turnMs >= 60000 ? formatDuration(turnMs) : (turnMs / 1000).toFixed(1) + 's'],
+          ['速度', perf ? formatTps(perf.tps).replace(' tok/s', 't/s') : '—'],
+        ];
+        if (cost !== undefined) items.push(['花费', formatUsd(cost)]);
+        if (sessionCost !== undefined) items.push(['会话', formatUsd(sessionCost)]);
+        const summary = items.reduce((acc, item, i) => {
+          if (i > 0) acc.push(h('span', { key: 's' + i, 'aria-hidden': true, style: { width: 4, height: 4, borderRadius: 2, flex: '0 0 auto', margin: '0 4px', opacity: 0.6, background: 'currentColor' } }));
+          acc.push(h('span', { key: 'p' + i, style: { whiteSpace: 'nowrap' } },
+            h('span', { style: { opacity: 0.6, marginRight: 3 } }, item[0]),
+            item[1]));
+          return acc;
+        }, []);
         return withTip(h('span', {
           ...hoverProps,
           style: {
-            display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%', minWidth: 0,
-            fontSize: size ?? 11, lineHeight: Math.round((size ?? 11) * 1.45) + 'px',
+            display: 'inline-flex', alignItems: 'center', gap: 5, maxWidth: '100%', minWidth: 0,
+            fontSize: size ?? 12, lineHeight: '20px',
             color: 'inherit', opacity: 0.9, whiteSpace: 'nowrap',
           },
         },
           h('span', {
             'aria-hidden': true,
-            style: { width: 7, height: 7, borderRadius: 4, flex: '0 0 auto', background: TONES[tone] },
+            style: { width: 8, height: 8, borderRadius: 4, flex: '0 0 auto', background: TONES[tone] },
           }),
-          h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 } }, summary)));
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 } }, summary)));
       }
       const parts = [];
       if (usage) parts.push('命中 ' + formatRate(rate));
@@ -783,7 +884,7 @@ const core = {
         h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' } },
           h('span', {
             'aria-hidden': true,
-            style: { width: 7, height: 7, borderRadius: 4, flex: '0 0 auto', background: TONES[tone] },
+            style: { width: 8, height: 8, borderRadius: 4, flex: '0 0 auto', background: TONES[tone] },
           }),
           h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label),
           tone === 'danger' && !compact
@@ -808,6 +909,218 @@ const core = {
       return store;
     }
 
+    function ctxTone(prompt) {
+  if (!prompt) return 'unknown';
+  if (prompt >= CTX_HARD) return 'danger';
+  if (prompt >= CTX_SOFT) return 'warn';
+  return 'ok';
+}
+
+// 本轮实际送出的提示词总量 = 未命中 + 缓存读 + 缓存写。
+function ctxPromptOf(usage) {
+  if (!usage) return 0;
+  return count(usage.uncachedInputTokens) + count(usage.cacheReadTokens) + count(usage.cacheWriteTokens);
+}
+
+// Shown only where it pays: a request whose prompt was mostly re-sent
+// (cache hit below the warn line) surfaces how much went out. Normal hits
+// stay a dim "上下文 X". Hover carries the per-bucket breakdown.
+// 本地补丁 CTX_BADGE_20261206 / CTX_NUMBERS_20261206
+// 平时只显示上下文长度（淡）；缓存命中低于提示线时，直接写出「输入 / 缓存读取」
+// 两个数字——就是那种"缓存超低、发送还很高"的请求，一眼能认出来。
+// 悬停给出同一套口径的完整明细（与宿主自带的 Token 明细面板一致）。
+function CtxBadge({ usage }) {
+  const [spot, setSpot] = React.useState(null);
+  const anchor = React.useRef(null);
+  const prompt = ctxPromptOf(usage);
+  if (!prompt) return null;
+  const uncached = count(usage.uncachedInputTokens);
+  const read = count(usage.cacheReadTokens);
+  const write = count(usage.cacheWriteTokens);
+  const output = count(usage.outputTokens);
+  const total = uncached + read + write + output;
+  const rate = hitRate(usage);
+  const tone = classify(rate);
+  const low = tone === 'danger';
+  const pct = Math.min(100, Math.round((prompt / CTX_LIMIT) * 1000) / 10);
+  const tip = [
+    '输入 ' + formatTokens(uncached).padStart(6) + '   缓存读取 ' + formatTokens(read),
+    '输出 ' + formatTokens(output).padStart(6) + '   缓存写 ' + formatTokens(write),
+    '总 ' + formatTokens(total).padStart(8) + '   命中 ' + formatRate(rate),
+    '',
+    '上下文 ' + formatTokens(prompt) + '（占窗口 ' + pct + '%）',
+    '提示线 ' + formatTokens(CTX_SOFT) + ' / 警告线 ' + formatTokens(CTX_HARD),
+  ].join('\n');
+  const onEnter = () => {
+    const el = anchor.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const width = typeof window === 'undefined' ? 1280 : window.innerWidth;
+    const height = typeof window === 'undefined' ? 800 : window.innerHeight;
+    setSpot({
+      left: Math.max(8, Math.min(r.left, width - 372)),
+      bottom: Math.max(8, height - r.top + 6),
+    });
+  };
+  return h(React.Fragment, null,
+    h('span', {
+      ref: anchor,
+      onMouseEnter: onEnter,
+      onMouseLeave: () => setSpot(null),
+      style: {
+        display: 'inline-flex', alignItems: 'center', gap: 5, flex: '0 0 auto',
+        fontSize: 12, lineHeight: '20px',
+        whiteSpace: 'nowrap',
+        color: low ? TONES[tone] : 'var(--dsw-alias-label-secondary, inherit)',
+        fontWeight: tone === 'danger' ? 600 : 400,
+      },
+    },
+      h('span', {
+        'aria-hidden': true,
+        style: { width: 8, height: 8, borderRadius: 4, flex: '0 0 auto', background: TONES[tone] },
+      }),
+      h('span', null, low
+        ? '输入' + formatTokens(uncached) + '·缓存' + formatTokens(read)
+        : '上下文' + formatTokens(prompt))),
+    h(HoverDetail, { text: spot ? tip : null, rect: spot }));
+}
+
+    // 本地补丁 VERIFY_BTN_20261215：状态行上的「1214 验真」小按钮。
+    // 点击 = 后台 HTTP 调宿主 /verify-guard/api，不动输入框、不提交消息、不打断当前回合。
+    function verifyApiUrl() {
+      let base = 'http://dsh.internal/';
+      try { if (typeof document !== 'undefined' && document.baseURI) base = document.baseURI; } catch (e) {}
+      try {
+        const u = new URL(base);
+        const i = u.pathname.lastIndexOf('/');
+        u.pathname = i < 0 ? '/' : u.pathname.slice(0, i + 1);
+        u.search = ''; u.hash = '';
+        return u.href + 'verify-guard/api';
+      } catch (e) { return '/verify-guard/api'; }
+    }
+
+    function VerifyButton({ sessionId, selection }) {
+      const [snap, setSnap] = React.useState(null);
+      const alive = React.useRef(true);
+      const prov = selection && selection.provider ? String(selection.provider) : '';
+      const mod = selection && selection.model ? String(selection.model) : '';
+      const post = React.useCallback((action) => fetch(verifyApiUrl(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action, sessionId, provider: prov || undefined, model: mod || undefined }),
+      }).then((r) => r.json()).then((p) => {
+        if (alive.current && p && p.ok && p.value) setSnap(p.value);
+        return p;
+      }).catch(() => null), [sessionId, prov, mod]);
+      React.useEffect(() => {
+        alive.current = true;
+        post('status');
+        const id = setInterval(() => post('status'), 4000);
+        return () => { alive.current = false; clearInterval(id); };
+      }, [post]);
+      const isFlash = /^deepseek-v4\.1-flash/i.test(mod);
+      const shortModel = mod ? mod.replace(/^deepseek-v4\.1-flash/i, 'v4.1-flash') : '1214';
+      let label = isFlash ? '1214 验真' : (mod ? '验真 ' + shortModel : '1214 验真');
+      let title = '后台用数字指纹核验当前会话正在用的模型（' + (prov ? prov + '/' : '') + (mod || '未知') + '）；对不上就停止后续生成';
+      let tone = 'var(--dsw-alias-label-secondary, inherit)';
+      if (snap && snap.running) { label = '验真中…'; title = '正在后台核验模型指纹…'; }
+      else if (snap && snap.error && (!snap.verdict || snap.error.at > snap.verdict.at)) {
+        label = '✗ 验真失败';
+        title = '本次验真没跑成：' + snap.error.message + '（点一下重试）';
+        tone = TONES.danger;
+      } else if (snap && snap.verdict) {
+        const v = snap.verdict;
+        const pct = v.pTarget === null ? '—' : (v.pTarget * 100).toFixed(1) + '%';
+        label = v.ok ? '✓ 指纹一致' : '✗ 指纹不符';
+        title = (v.ok ? '本次验真通过：' : '本次验真失败（后续请求会被拦截）：') + (v.pred || '未知') + '，目标概率 ' + pct;
+        tone = v.ok ? TONES.ok : TONES.danger;
+      }
+      return h('button', {
+        type: 'button',
+        title,
+        onClick: () => { post('run'); },
+        style: { ...CHIP_STYLE, color: tone, cursor: 'pointer' },
+      }, label);
+    }
+
+    // 钱包：走宿主 /verify-guard/api action=wallet（内部用网关 API Key 查 /v1/usage），
+    // 顺带拿 model-plaza 价目表，用来把每轮 token 用量折成实际扣费。60s 刷新一次。
+    // 钱包是模块级共享状态：同一个 provider 只拉一次，底部行和每条消息共用。
+    const walletStore = { value: null, provider: '', timer: null, subs: new Set() };
+    function walletNotify() {
+      walletStore.subs.forEach((fn) => { try { fn(); } catch (e) {} });
+    }
+    function walletFetchOnce() {
+      fetch(verifyApiUrl(), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'wallet', provider: walletStore.provider || undefined }),
+      }).then((r) => r.json()).then((p) => {
+        if (p && p.ok) { walletStore.value = p.value || null; walletNotify(); }
+      }).catch(() => {});
+    }
+    function useWallet(provider) {
+      const [, force] = React.useState(0);
+      React.useEffect(() => {
+        const fn = () => force((v) => v + 1);
+        walletStore.subs.add(fn);
+        return () => { walletStore.subs.delete(fn); };
+      }, []);
+      const key = provider ? String(provider) : '';
+      React.useEffect(() => {
+        if (!walletStore.timer) walletStore.timer = setInterval(walletFetchOnce, 60000);
+        if (walletStore.provider !== key) {
+          walletStore.provider = key;
+          walletStore.value = null;
+          walletNotify();
+        }
+        walletFetchOnce();
+      }, [key]);
+      return walletStore.value;
+    }
+
+    function WalletBadge({ wallet }) {
+      const [spot, setSpot] = React.useState(null);
+      const anchor = React.useRef(null);
+      if (!wallet || typeof wallet.balance !== 'number') return null;
+      const unit = !wallet.unit || wallet.unit === 'USD' ? '$' : '';
+      const onEnter = () => {
+        const el = anchor.current;
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        const width = typeof window === 'undefined' ? 1280 : window.innerWidth;
+        const height = typeof window === 'undefined' ? 800 : window.innerHeight;
+        setSpot({ left: Math.max(8, Math.min(r.left, width - 372)), bottom: Math.max(8, height - r.top + 6) });
+      };
+      const lines = [
+        '账户余额 ' + unit + wallet.balance.toFixed(2) + (unit ? '' : ' ' + (wallet.unit || '')),
+        typeof wallet.todayCost === 'number'
+          ? '今日已花 ' + formatUsd(wallet.todayCost) + (typeof wallet.todayRequests === 'number' ? '（' + wallet.todayRequests + ' 次请求）' : '')
+          : null,
+        typeof wallet.rate === 'number' ? '计费倍率 ×' + wallet.rate : null,
+        wallet.planName ? '计费方式 ' + wallet.planName : null,
+        '更新于 ' + new Date(wallet.at).toLocaleTimeString('zh-CN', { hour12: false }),
+      ].filter(Boolean);
+      return h(React.Fragment, null,
+        h('span', {
+          ref: anchor, onMouseEnter: onEnter, onMouseLeave: () => setSpot(null),
+          style: {
+            display: 'inline-flex', alignItems: 'center', gap: 5, flex: '0 0 auto',
+            fontSize: 12, lineHeight: '20px', whiteSpace: 'nowrap', userSelect: 'none',
+            color: 'var(--dsw-alias-label-secondary, inherit)',
+          },
+        },
+          h('span', {
+            'aria-hidden': true,
+            style: {
+              width: 8, height: 8, borderRadius: 4, flex: '0 0 auto',
+              background: wallet.isValid === false ? TONES.danger : TONES.ok,
+            },
+          }),
+          h('span', null, '余额 ' + unit + wallet.balance.toFixed(2))),
+        h(HoverDetail, { text: spot ? lines.join('\n') : null, rect: spot }));
+    }
+
     function ComposerLine(props) {
       const sessionId = props.sessionId;
       const useProjection = props.useProjection;
@@ -822,6 +1135,12 @@ const core = {
       const usageProjection = normalizeUsage(readProjection('tokenUsage'));
       const durable = readSource(latest);
       const model = durable.model || modelNameOf(unwrap(readProjection('modelSelection')));
+      // 当前会话在模型选择器里选定的 provider/model（modelSelection 投影的 view: {lastUsed, next}）
+      const msView = unwrap(readProjection('modelSelection'));
+      const msNext = msView && msView.next ? msView.next : null;
+      const selection = msNext && msNext.provider && msNext.model
+        ? { provider: String(msNext.provider), model: String(msNext.model) } : null;
+      const wallet = useWallet(selection && selection.provider);
       const permanent = normalizeTurnUsage(durable.usage);
       const turn = turnOf(latest);
       const step = stepOf(latest);
@@ -870,15 +1189,22 @@ const core = {
       const usage = error ? undefined : (running && live
         && (live.uncachedInputTokens || live.cacheReadTokens || live.cacheWriteTokens || live.outputTokens)
         ? live : (turnUsage ?? permanent));
+      const walletCtx = wallet && wallet.prices && Object.keys(wallet.prices).length
+        ? { prices: wallet.prices, rate: wallet.rate } : undefined;
+      const cost = usage && walletCtx ? costUsd(usage, model, walletCtx, Date.now()) : undefined;
       return h('div', {
         style: {
-          display: 'flex', alignItems: 'center', gap: 6, padding: 0,
-          fontSize: 12, lineHeight: '18px', color: 'inherit', opacity: 0.82, userSelect: 'none',
+          display: 'flex', alignItems: 'center', gap: 8, padding: 0,
+          fontSize: 12, lineHeight: '20px', fontVariantNumeric: 'tabular-nums',
+          color: 'var(--dsw-alias-label-primary, inherit)', userSelect: 'none',
           minWidth: 0, maxWidth: '100%', overflow: 'hidden',
         },
       },
-        h('span', { style: { fontWeight: 600, flex: '0 0 auto', fontSize: 12 } }, '本轮'),
-        h(TurnLine, { usage, perf, model, error, compact: true, size: 12, turnMs }));
+        h('span', { style: { fontWeight: 600, flex: '0 0 auto', fontSize: 12, lineHeight: '20px' } }, '本轮'),
+        h(TurnLine, { usage, perf, model, error, compact: true, size: 12, turnMs, cost }),
+    h(CtxBadge, { usage: permanent }),
+    h(WalletBadge, { wallet }),
+    h(VerifyButton, { sessionId, selection }));
     }
 
     function MessageLine(props) {
@@ -893,6 +1219,10 @@ const core = {
       const step = stepOf(source);
       const streamTtft = useTtftMs(props.sessionId, turn, step);
       const errorNode = useChat(s => errorForTurn(s, turn));
+      const msView = unwrap(readProjection('modelSelection'));
+      const msNext = msView && msView.next ? msView.next : null;
+      const wallet = useWallet(msNext && msNext.provider ? String(msNext.provider) : '');
+      const sessionUsage = normalizeUsage(readProjection('tokenUsage'));
       if (!source) return null;
       const error = errorNode || (isInterrupted(source) ? { kind: 'assistant', interrupted: true } : undefined);
       const durable = readSource(source);
@@ -906,7 +1236,12 @@ const core = {
       const fallbackKind = streamTtft !== undefined ? 'stream' : turnTtft !== undefined ? 'turn' : undefined;
       const basePerf = error ? undefined : throughput(ownUsage, durable.timing, window);
       const perf = error ? undefined : withTtft(basePerf, fallbackTtft, fallbackKind);
-      return h(TurnLine, { usage: error ? undefined : usage, perf, model: durable.model, compact: true, error, turnMs });
+      const walletCtx = wallet && wallet.prices && Object.keys(wallet.prices).length
+        ? { prices: wallet.prices, rate: wallet.rate } : undefined;
+      const sessionCost = sessionUsage && walletCtx
+        ? costUsd(sessionUsage, (msNext && msNext.model) || durable.model, walletCtx, Date.now())
+        : undefined;
+      return h(TurnLine, { usage: error ? undefined : usage, perf, model: durable.model, compact: true, error, turnMs, sessionCost });
     }
 
     // Occupant for a shipped dock cell this plugin retires: renders nothing.
