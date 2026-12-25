@@ -359,6 +359,182 @@ function classify(rate, thresholds) {
   return 'ok';
 }
 
+// ---- 每步发送规模与缓存命中判定（2026-12-25 恢复原始设计口径） ----
+// 用户最初为什么做这个插件：上下文变大以后，一个大回合里模型会被调用很多次（每调用一次工具，下一步就把
+// 整段提示词原样再发一遍）。只要某一步的缓存命中特别低，这一大段上下文就是按「未缓存输入」的高价
+// 重新计费的，钱就是这样浪费掉的。所以要盯的是「每一步真实发送了多大的提示词、其中缓存命中多少」，
+// 把缓存特别低的那一步用红字标出来；不是「提示词一大就变红」。
+//   命中率 = cacheRead / (未缓存输入 + 缓存读 + 缓存写)，与官方一致，输出 token 不进分母。
+//   红字（danger）< 60%：未缓存占该步发送量 > 40%，即缓存特别低；
+//   60%–85% 偏低（warn，保持灰色不打扰）；>= 85% 正常（ok）。
+// 判定只看命中率（与提示词绝对大小无关）。整轮合计只是把各步发送量相加，说明这一轮一共发了多少、
+// 其中有多少未缓存是按高价计费的；它既不是上下文窗口占用，也不拿它除以任何写死的窗口常量。
+
+// 单步：把该次请求的用量拆成 未缓存输入 / 缓存读 / 缓存写 / 输出 与命中率、颜色档位。
+function stepBreakdown(rawUsage) {
+  const usage = normalizeTurnUsage(rawUsage);
+  if (!usage) return undefined;
+  const send = usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+  // 只有输出、没有任何提示词分桶的样本量不出命中率，也不算「发送」，视为未上报。
+  if (send === 0) return undefined;
+  const rate = hitRate(usage);
+  return {
+    send, uncached: usage.uncachedInputTokens, read: usage.cacheReadTokens,
+    write: usage.cacheWriteTokens, output: usage.outputTokens,
+    rate, tone: classify(rate),
+  };
+}
+
+// 整轮汇总：steps = [{ step, usage }]，只统计该轮真实上报了用量的步骤。
+// 未上报用量的步骤（只见到 step/start、还没见到 assistant/message）单列在 unmeasured，
+// 既不计入合计，也不当成 0% 命中判红。
+function summarizeSteps(steps) {
+  if (!Array.isArray(steps)) return undefined;
+  const rows = [];
+  const unmeasured = [];
+  for (const item of steps) {
+    if (!item) continue;
+    const b = stepBreakdown(item.usage);
+    if (!b) { if (item.step !== undefined) unmeasured.push(item.step); continue; }
+    rows.push({ step: item.step, ...b });
+  }
+  rows.sort((a, b) => (a.step ?? 0) - (b.step ?? 0));
+  unmeasured.sort((a, b) => (a ?? 0) - (b ?? 0));
+  if (rows.length === 0) return undefined;
+  const total = { send: 0, uncached: 0, read: 0, write: 0, output: 0 };
+  for (const row of rows) {
+    total.send += row.send; total.uncached += row.uncached; total.read += row.read;
+    total.write += row.write; total.output += row.output;
+  }
+  // 整轮命中率 = 整轮缓存读 / 整轮发送的提示词总量，仍是命中率，不是占窗口比例。
+  const rate = total.send > 0 ? total.read / total.send : undefined;
+  const low = rows.filter(row => row.tone === 'danger').map(row => row.step);
+  return {
+    steps: rows, count: rows.length, unmeasured,
+    send: total.send, uncached: total.uncached, read: total.read, write: total.write, output: total.output,
+    rate, tone: classify(rate), low, lowCount: low.length,
+  };
+}
+
+// 命中率显示到一位小数：7.4% 这样的低命中必须能看出「特别低」，不能四舍五入成 7%。
+function formatRateFine(rate) {
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) return '—';
+  return Math.round(rate * 1000) / 10 + '%';
+}
+
+// 原始 token 数带千分位，悬停里给的是可逐位核对的真实数字。
+function formatExactCount(value) {
+  return String(Math.round(count(value))).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+// 状态栏红字短标最多列出的编号数（2026-12-25 收敛：24 → 6，保证短标很短，不挤掉右侧估费/余额）。
+// 超出时只列前 6 个 +「…共N步」，总数不丢；逐行明细在浮窗里。
+const LOW_TAG_MAX = 6;
+// 浮窗顶部红字汇总行里最多逐个点名的低命中步骤数（再多写「…共N步」；总数始终写明）。
+const LOW_LIST_MAX = 24;
+// 浮窗在收起状态下最多展示的步骤行数：长回合也不随步数无限增长。
+// 16 行预算优先给低命中，但给正常命中保留少量名额（POPUP_NORMAL_RESERVE）：低命中最多占 12 行；
+// 低命中不足 12 行时正常命中补满到 16 行；正常命中总数不足 4 时全列。
+// （2026-12-25 用户反馈：低命中多时也不能一个正常步骤都不显示——至少保留最近 4 个正常步骤行。）
+const POPUP_MAX_ROWS = 16;
+const POPUP_NORMAL_RESERVE = 4;
+
+// 状态栏红字的紧凑短标：只列低命中步骤的编号，不把每步明细塞进状态栏。
+// 低命中步骤 <= max 时全列（第1/3/13步）；超过时列前 max 个并注明总数（第1/3/13/24…共40步）。
+// 明细（未缓存 / 缓存读 / 命中率）一律放悬停浮窗，由逐步行展示。
+function formatLowSteps(low, max) {
+  const list = Array.isArray(low) ? low.filter(n => typeof n === 'number' && Number.isFinite(n)) : [];
+  if (list.length === 0) return '';
+  const limit = typeof max === 'number' && max > 0 ? max : 6;
+  if (list.length <= limit) return '第' + list.join('/') + '步';
+  return '第' + list.slice(0, limit).join('/') + '…共' + list.length + '步';
+}
+
+// 悬停浮窗的步骤行挑选（有界，长回合不占满屏幕）：
+//   - 正常命中先保留最近 reserve 个名额（默认 4；正常命中总数不足 reserve 时全部保留），
+//     所以低命中最多占 maxRows - normalReserve 行（默认 16 - 4 = 12）；按步号升序取前面的低命中，
+//     超出部分计入 lowOmitted，绝不静默丢弃（调用方写明「还有 M 个低命中未逐行展开（共 N 个）」）。
+//   - 正常步骤在剩余名额内取最近的若干步（升序呈现）；更早的只计数 normalOmitted。
+//   - 低命中一个都没有时：正常命中补满到 maxRows 行（最近 16 步）。
+//   - 展开全部（调用方传 maxRows = steps.length）时两组都完整返回，不再截断。
+// 返回 { low, normal, lowShown, lowTotal, lowOmitted, normalShown, normalTotal, normalOmitted, truncated }。
+function popupLayout(steps, opts) {
+  const list = (Array.isArray(steps) ? steps : []).filter(row => row && typeof row === 'object');
+  const maxRows = opts && typeof opts.maxRows === 'number' && opts.maxRows > 0 ? Math.floor(opts.maxRows) : POPUP_MAX_ROWS;
+  const reserve = opts && typeof opts.reserveNormal === 'number' && opts.reserveNormal >= 0 ? Math.floor(opts.reserveNormal) : POPUP_NORMAL_RESERVE;
+  const lowAll = list.filter(row => row.tone === 'danger');
+  const normalAll = list.filter(row => row.tone !== 'danger');
+  // 正常命中的保留名额：不超过 reserve，也不超过实际正常步数；正常步骤一个都没有时不占名额（低命中可占满 16 行）。
+  const normalReserve = Math.min(reserve, normalAll.length, maxRows);
+  const lowLimit = Math.max(0, maxRows - normalReserve);
+  const low = lowAll.slice(0, lowLimit);
+  // 正常步骤在剩余行预算内取最近的（升序呈现）。
+  const normalBudget = Math.max(0, maxRows - low.length);
+  const normal = normalAll.length > normalBudget ? normalAll.slice(normalAll.length - normalBudget) : normalAll;
+  return {
+    low, normal,
+    lowShown: low.length, lowTotal: lowAll.length, lowOmitted: lowAll.length - low.length,
+    normalShown: normal.length, normalTotal: normalAll.length, normalOmitted: normalAll.length - normal.length,
+    truncated: lowAll.length > low.length || normalAll.length > normal.length,
+  };
+}
+
+// 悬停浮窗的最大高度（像素）：取视口高度的 60%，且不超过 560px。
+// 纯函数便于在 node 里覆盖不同视口高度做断言；调用方在浏览器里传 window.innerHeight。
+// 极矮视口（< 67px，现实中不存在）下保底 40px，其余情况都严格不超过 60% 视口。
+const POPUP_MAX_HEIGHT = 560;
+function popupMaxHeight(viewportHeight) {
+  const vh = typeof viewportHeight === 'number' && Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 800;
+  return Math.max(40, Math.min(POPUP_MAX_HEIGHT, Math.floor(vh * 0.6)));
+}
+
+// 悬停浮窗的位置（纯函数，按鼠标指针坐标算，2026-12-25 用户反馈「显示的位置也不是鼠标的位置」）：
+//   优先放在指针右上方：左边 = 指针 x + 12；底边在指针上方 12px（CSS bottom = 视口高 - 指针 y + 12）。
+//   右侧放不下时翻到指针左侧（x - 12 - 浮窗宽）；上下哪边空间大放哪边（状态栏贴近底部 → 在上方），
+//   上方放不下（远离底部的徽标）就翻到指针下方（top = 指针 y + 14）。
+//   left 夹在 [8, 视口宽 - 浮窗宽 - 8]；上方放置时顶边 = 指针 y - 12 - maxHeight 永不低于 8；
+//   下方放置时底边 = top + maxHeight 永不超过 视口高 - 8。maxHeight 仍封顶 60% 视口且 <= 560px。
+// 返回 { side: 'above'|'below', left, bottom?, top?, maxHeight }（left/top/bottom 为 CSS 像素，可直接用于 fixed 定位）。
+const POPUP_GAP = 12;
+const POPUP_EDGE = 8;
+const POPUP_ASSUMED_WIDTH = 480;
+const POPUP_BELOW_SHIFT = 2;
+// 尺寸取整（2026-12-25 真实 Chromium 回放发现）：pointer x 是小数（如 519.5、808.2），
+// left = x+12 会得到 531.5px；Chromium 对 fixed 定位的小数像素按 1/64px 布局单位取整，
+// 实测 531.5 被画到 531、818.2 被画到 818，间距就变成 11.5 而不是 12。这里先把指针坐标和
+// 视口取整，保证写进 style 的 left/top/bottom 都是整数 CSS 像素，实测间距稳定 12。
+function popupPlacement(pointerX, pointerY, viewportWidth, viewportHeight, opts) {
+  const num = (v, fallback) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+  const vw = Math.round(Math.max(1, num(viewportWidth, 1280)));
+  const vh = Math.round(Math.max(1, num(viewportHeight, 800)));
+  const width = Math.round(Math.max(1, num(opts && opts.width, POPUP_ASSUMED_WIDTH)));
+  const px = Math.max(0, Math.min(Math.round(num(pointerX, vw / 2)), vw));
+  const py = Math.max(0, Math.min(Math.round(num(pointerY, vh - 40)), vh));
+  const cap = popupMaxHeight(vh);
+  const rightX = px + POPUP_GAP;
+  const leftX = px - POPUP_GAP - width;
+  let left;
+  if (rightX + width <= vw - POPUP_EDGE) left = rightX;
+  else if (leftX >= POPUP_EDGE) left = leftX;
+  else left = Math.max(POPUP_EDGE, Math.min(rightX, vw - POPUP_EDGE - width));
+  const above = py - POPUP_GAP - POPUP_EDGE;          // 指针上方可用高度（扣掉间隙和顶边距）
+  const belowTop = py + POPUP_GAP + POPUP_BELOW_SHIFT; // 下方放置时的 CSS top
+  const below = vh - POPUP_EDGE - belowTop;            // 指针下方可用高度
+  if (above >= below) {
+    return { side: 'above', left, bottom: vh - py + POPUP_GAP, maxHeight: Math.max(40, Math.min(cap, above)) };
+  }
+  return { side: 'below', left, top: belowTop, maxHeight: Math.max(40, Math.min(cap, below)) };
+}
+
+// 每步一行文字（悬停明细用）：第N步 发{发送量}＝未缓存{…}＋缓存读{…}（＋缓存写） 命中{一位小数%}
+// 红字行的末尾直接写「◀ 缓存低」，编号就是回合里的 step 号（模型第几次被调用）。
+function stepRowLine(row) {
+  const parts = ['第' + row.step + '步', '发 ' + formatTokens(row.send), '＝未缓存 ' + formatTokens(row.uncached), '+ 缓存读 ' + formatTokens(row.read)];
+  if (row.write > 0) parts.push('+ 缓存写 ' + formatTokens(row.write));
+  parts.push('命中 ' + formatRateFine(row.rate));
+  return parts.join(' ') + (row.tone === 'danger' ? ' ◀ 缓存低' : '');
+}
+
 // Money the miss actually spent: had the uncached prompt portion been served
 // from cache it would have been billed at the hit rate instead.
 function wastedUsd(usage, model, when) {
@@ -466,6 +642,77 @@ function costUsd(usage, model, ctx, when) {
   return total * rate * timeMultiplierOf(e.timePricing, when);
 }
 
+// 浮窗行内容（纯数据，便于单测/回放）：summary 来自 summarizeSteps，whole 是无单步时的整轮兜底。
+// expanded=false：收起态，步骤行受 popupLayout 的 POPUP_MAX_ROWS=16 上限约束；低命中优先占满。
+// expanded=true：展开态，全部步骤行都列出来，靠浮窗自身 maxHeight + overflowY:auto 内部滚动看全。
+function badgeLines(summary, whole, expanded) {
+  const lines = [];
+  if (summary) {
+    lines.push({ text: '本轮发送合计（' + summary.count + ' 步相加，不是窗口占用）', tone: 'head' });
+    lines.push({ text: '发送 ' + formatExactCount(summary.send) + ' = 未缓存 ' + formatExactCount(summary.uncached)
+      + ' + 缓存读 ' + formatExactCount(summary.read) + (summary.write ? ' + 缓存写 ' + formatExactCount(summary.write) : '') });
+    lines.push({ text: '缓存命中 ' + formatRateFine(summary.rate) + '（按发送量加权）；输出另计 ' + formatExactCount(summary.output) });
+    if (summary.lowCount > 0) {
+      const named = summary.low.length <= LOW_LIST_MAX
+        ? '第' + summary.low.join('/') + '步'
+        : '第' + summary.low.slice(0, LOW_LIST_MAX).join('/') + '…共' + summary.lowCount + '步';
+      lines.push({ text: '缓存特别低 ' + summary.lowCount + ' 步（命中 < 60% ≈ 未缓存占发送量 > 40%）：' + named, tone: 'danger' });
+    } else if (summary.rate !== undefined && summary.rate < 0.85) {
+      lines.push({ text: '整轮命中偏低（60%–85%），没有低于 60% 的红字步骤', tone: 'dim' });
+    }
+    const layout = expanded
+      ? popupLayout(summary.steps, { maxRows: summary.steps.length })
+      : popupLayout(summary.steps);
+    if (layout.lowTotal > 0) {
+      lines.push({ text: '', tone: 'dim' });
+      lines.push({
+        text: layout.lowOmitted > 0
+          ? '缓存低的步骤（逐行展开前 ' + layout.lowShown + ' 个，共 ' + layout.lowTotal + ' 个）'
+          : '缓存低的步骤（' + layout.lowShown + ' 个全列，红字）',
+        tone: 'head',
+      });
+      for (const row of layout.low) lines.push({ text: stepRowLine(row), tone: 'danger' });
+      if (layout.lowOmitted > 0) {
+        lines.push({
+          text: '…还有 ' + layout.lowOmitted + ' 个低命中步骤未逐行展开（共 ' + layout.lowTotal + ' 个低命中）；'
+            + '点浮窗底部「展开全部」可在浮窗内滚动看全',
+          tone: 'danger',
+        });
+      }
+    }
+    if (layout.normalShown > 0) {
+      lines.push({ text: '', tone: 'dim' });
+      lines.push({
+        text: layout.lowTotal > 0
+          ? '其余正常步骤（最近 ' + layout.normalShown + ' 个）'
+          : '逐步发送明细（最近 ' + layout.normalShown + ' 步，正常命中）',
+        tone: 'head',
+      });
+      for (const row of layout.normal) lines.push({ text: stepRowLine(row), tone: 'normal' });
+      if (layout.normalOmitted > 0) {
+        lines.push({ text: '更早的 ' + layout.normalOmitted + ' 步正常命中只统计不逐行列（已显示最近 ' + layout.normalShown + ' 步）', tone: 'dim' });
+      }
+    } else if (layout.normalTotal > 0) {
+      // 零展开：低命中已占满 16 行，正常命中的明细一行都不列，只提一嘴有多少步（不出现「最近 0 步」）。
+      lines.push({ text: '其余 ' + layout.normalTotal + ' 步正常命中只统计、不逐行列', tone: 'dim' });
+    }
+    if (summary.unmeasured.length) {
+      const named = summary.unmeasured.length <= LOW_LIST_MAX
+        ? summary.unmeasured.join('、') : summary.unmeasured.slice(0, LOW_LIST_MAX).join('、') + '…';
+      lines.push({ text: '另有 ' + summary.unmeasured.length + ' 步尚未上报用量（第 ' + named + ' 步）：不计入合计，不判红', tone: 'dim' });
+    }
+    lines.push({ text: '每步：发 = 未缓存 + 缓存读（+ 缓存写）；命中 = 缓存读 ÷ 发送量；红字 = 命中 < 60%', tone: 'dim' });
+    lines.push({ text: '窗口占用请看右侧官方圆环（单次请求的投影），这里只算本轮发送量', tone: 'dim' });
+  } else {
+    lines.push({ text: '本轮发送合计（整轮聚合，没有单步明细）', tone: 'head' });
+    lines.push({ text: '发送 ' + formatExactCount(whole.send) + ' = 未缓存 ' + formatExactCount(whole.uncached)
+      + ' + 缓存读 ' + formatExactCount(whole.read) + (whole.write ? ' + 缓存写 ' + formatExactCount(whole.write) : '') });
+    lines.push({ text: '缓存命中 ' + formatRateFine(whole.rate) + '（按发送量加权）；输出另计 ' + formatExactCount(whole.output) });
+    lines.push({ text: '这一步没有单步明细（事件窗口未含各步用量），所以不标红；窗口占用请看右侧官方圆环', tone: 'dim' });
+  }
+  return lines;
+}
+
 export const core = {
   PRICES, isPeakTime, priceFamily, modelNameOf, normalizeUsage, normalizeTurnUsage, hitRate,
   throughput, formatTps, formatSeconds, formatDuration, turnDurationMs,
@@ -473,5 +720,8 @@ export const core = {
   isTokenDelta, runFirstTokenTime, assistantStreamFirstTokenTime,
   sumUsage, subtractUsage, classify, wastedUsd, isEvidence, usageOfTurn,
   formatTokens, formatRate, formatUsd, unwrap, priceEntryFor, timeMultiplierOf, costUsd,
+  stepBreakdown, summarizeSteps, formatRateFine, formatExactCount, formatLowSteps, popupLayout,
+  LOW_TAG_MAX, LOW_LIST_MAX, POPUP_MAX_ROWS, POPUP_NORMAL_RESERVE, POPUP_MAX_HEIGHT,
+  popupMaxHeight, popupPlacement, stepRowLine, badgeLines,
   isInterrupted, errorForTurn, tailError, errorLabel, errorDetail,
 };
